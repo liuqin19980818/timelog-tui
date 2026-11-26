@@ -1,0 +1,15 @@
+[package]
+name = "timelog-tui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.29"
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+unicode-width = "0.2"
+# 剪贴板跨平台（macOS/Windows/Linux）。只需文本，默认 image 特性全关；
+# wayland-data-control 让 arboard 在纯 Wayland 下走 wl-clipboard（X11 仍走 x11rb）
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

@@ -1,0 +1,124 @@
+# timelog-tui 跨平台构建：
+# - 普通 push / PR：只做编译检查（不上传产物）
+# - 打 v* 标签：编译 12 个目标 → 打包 → 自动创建 GitHub Release（压缩包 + SHA256SUMS）
+#
+# 目标矩阵：
+#   Linux  7 个：x86_64 / aarch64 / armv7hf / i686 / riscv64（gnu）+ x86_64 / aarch64（musl 静态）
+#   Windows 3 个：x86_64 / i686 / aarch64（msvc）
+#   macOS  2 个：x86_64 / aarch64
+#
+# Linux 全部走 cross（Docker 容器内编译，链接旧 glibc，产物在老发行版上也能运行；
+# 依赖树是纯 Rust，无需容器里装额外 C 库）。
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ---- Linux（cross 编译）----
+          - { target: x86_64-unknown-linux-gnu,      os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: aarch64-unknown-linux-gnu,     os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: armv7-unknown-linux-gnueabihf, os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: i686-unknown-linux-gnu,        os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: riscv64gc-unknown-linux-gnu,   os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: x86_64-unknown-linux-musl,     os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: aarch64-unknown-linux-musl,    os: ubuntu-24.04, cross: true, archive: tar.gz }
+          # ---- Windows ----
+          - { target: x86_64-pc-windows-msvc,        os: windows-latest, archive: zip }
+          - { target: i686-pc-windows-msvc,          os: windows-latest, archive: zip }
+          - { target: aarch64-pc-windows-msvc,       os: windows-11-arm, archive: zip }
+          # ---- macOS ----
+          - { target: x86_64-apple-darwin,           os: macos-15, archive: tar.gz }
+          - { target: aarch64-apple-darwin,          os: macos-15, archive: tar.gz }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --release --target ${{ matrix.target }} --locked
+
+      - name: Build
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --target ${{ matrix.target }} --locked
+
+      - name: Package (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          staging="timelog-tui-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/timelog-tui" "$staging/"
+          cp README.md "$staging/"
+          tar -czf "$staging.tar.gz" "$staging"
+
+      - name: Package (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $staging = "timelog-tui-${{ matrix.target }}"
+          New-Item -ItemType Directory $staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/timelog-tui.exe" $staging/
+          Copy-Item README.md $staging/
+          Compress-Archive -Path $staging -DestinationPath "$staging.zip"
+
+      # 平时 push/PR 不上传产物，只有打标签时才传给 release 用
+      - name: Upload artifact
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: timelog-tui-${{ matrix.target }}
+          path: timelog-tui-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
