@@ -4,7 +4,7 @@
 //! | --- | --- | --- | --- |
 //! | 配置 | `XDG_CONFIG_HOME` | `~/.config/timelog-tui/` | `config.toml` |
 //! | 业务数据 | `XDG_DATA_HOME` | `~/.local/share/timelog-tui/` | `timelog.csv` |
-//! | 运行状态 | `XDG_STATE_HOME` | `~/.local/state/timelog-tui/` | `state.toml`（上次选中类别） |
+//! | 运行状态 | `XDG_STATE_HOME` | `~/.local/state/timelog-tui/` | `state.toml`（上次选中类别）+ `instance.lock` / `instance.sock`（单实例锁与 IPC） |
 //! | 缓存 | `XDG_CACHE_HOME` | `~/.cache/timelog-tui/` | 暂无（无可重建内容，故不创建） |
 
 use std::path::PathBuf;
@@ -17,12 +17,17 @@ pub struct Paths {
     pub csv: PathBuf,
     /// state.toml
     pub state: PathBuf,
+    /// instance.lock（单实例 OS 级文件锁的载体；不以文件存在与否判活）
+    pub lock: PathBuf,
+    /// instance.sock（单实例 IPC：unix 域套接字 / windows 命名管道名）
+    pub sock: PathBuf,
 }
 
 impl Paths {
     /// 按 XDG 规范解析三类路径（缓存暂未使用）。
     pub fn resolve() -> Paths {
         let app = "timelog-tui";
+        let state_dir = xdg_dir("XDG_STATE_HOME", ".local/state").join(app);
         Paths {
             config: xdg_dir("XDG_CONFIG_HOME", ".config")
                 .join(app)
@@ -30,9 +35,9 @@ impl Paths {
             csv: xdg_dir("XDG_DATA_HOME", ".local/share")
                 .join(app)
                 .join("timelog.csv"),
-            state: xdg_dir("XDG_STATE_HOME", ".local/state")
-                .join(app)
-                .join("state.toml"),
+            state: state_dir.join("state.toml"),
+            lock: state_dir.join("instance.lock"),
+            sock: state_dir.join("instance.sock"),
         }
     }
 }
@@ -80,5 +85,15 @@ mod tests {
         );
         assert!(p.csv.ends_with("timelog-tui/timelog.csv"), "{:?}", p.csv);
         assert!(p.state.ends_with("timelog-tui/state.toml"), "{:?}", p.state);
+        assert!(
+            p.lock.ends_with("timelog-tui/instance.lock"),
+            "{:?}",
+            p.lock
+        );
+        assert!(
+            p.sock.ends_with("timelog-tui/instance.sock"),
+            "{:?}",
+            p.sock
+        );
     }
 }

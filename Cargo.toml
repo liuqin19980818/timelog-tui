@@ -1,7 +1,9 @@
 [package]
 name = "timelog-tui"
-version = "0.1.0"
+version = "0.20.0"
 edition = "2021"
+# 1.89 起标准库自带 OS 级文件锁（File::try_lock），单实例守卫依赖它
+rust-version = "1.89"
 
 [dependencies]
 ratatui = "0.29"
@@ -13,3 +15,6 @@ unicode-width = "0.2"
 # 剪贴板跨平台（macOS/Windows/Linux）。只需文本，默认 image 特性全关；
 # wayland-data-control 让 arboard 在纯 Wayland 下走 wl-clipboard（X11 仍走 x11rb）
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# 单实例 IPC：跨平台本地 socket（macOS/Linux unix 域套接字、Windows 命名管道），
+# 纯 Rust、默认同步 API、零默认依赖；避免手写 Win32 命名管道代码
+interprocess = "2.4"

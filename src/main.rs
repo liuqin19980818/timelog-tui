@@ -1,6 +1,7 @@
 mod config;
 mod paths;
 mod pie;
+mod single_instance;
 mod state;
 mod storage;
 mod text;
@@ -335,6 +336,12 @@ impl App {
         }
     }
 
+    /// 收到重复启动（副实例）的 IPC 通知：唤起窗口的副作用在 [`single_instance`] 完成，
+    /// 这里只更新状态栏提示。不影响任何应用状态。
+    fn on_secondary_launch(&mut self) {
+        self.status = Some("检测到重复启动：已尝试唤起当前窗口".to_string());
+    }
+
     /// 处理按键；返回 false 表示退出程序。
     fn on_key(&mut self, key: KeyEvent) -> bool {
         match self.view {
@@ -402,7 +409,11 @@ impl App {
                 // Backspace 在此一律忽略（文字输入只在类别菜单窗口内）。
                 match key.code {
                     // 退出不结束会话：进行中的任务留在 state.toml，重启后继续计时
-                    KeyCode::Esc => return false,
+                    KeyCode::Esc => {
+                        // 退出前把当前状态落盘（幂等；进行中任务不清算）
+                        self.persist_state();
+                        return false;
+                    }
                     KeyCode::Enter => {
                         if self.is_menu_slot() {
                             // 类别菜单入口 → 打开二级窗口（添加自定义类别在窗口内，防误触）
@@ -563,15 +574,30 @@ fn format_loaded_line(r: &Record) -> String {
 }
 
 fn main() -> std::io::Result<()> {
+    // 单实例判定必须先于 App::new() 与终端初始化：副实例不触碰任何应用状态文件，
+    // 只通过 IPC 通知已有实例后正常退出。
+    let instance = match single_instance::acquire(&Paths::resolve())? {
+        single_instance::Outcome::Primary(instance) => instance,
+        single_instance::Outcome::Notified => {
+            println!("timelog-tui 已在运行：已通知现有实例并尝试唤起其窗口。");
+            return Ok(());
+        }
+    };
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, &instance);
     ratatui::restore();
     result
 }
 
-fn run(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
+fn run(terminal: &mut DefaultTerminal, instance: &single_instance::Instance) -> std::io::Result<()> {
     let mut app = App::new();
     loop {
+        // 其他启动尝试（副实例）：尽力唤起本窗口 + 状态栏提示
+        while let Some(_msg) = instance.try_recv() {
+            single_instance::bring_to_front();
+            app.on_secondary_launch();
+        }
+
         terminal.draw(|f| draw(f, &app))?;
 
         // 每 500ms 超时重绘，让右上角计时器走秒；有按键才处理输入
@@ -883,6 +909,8 @@ mod tests {
             config: dir.join("config.toml"),
             csv: dir.join("timelog.csv"),
             state: dir.join("state.toml"),
+            lock: dir.join("instance.lock"),
+            sock: dir.join("instance.sock"),
         }
     }
 
@@ -1081,6 +1109,38 @@ mod tests {
         assert!(app.on_key(key(KeyCode::Esc))); // 取消提示，不退出
         assert!(app.pending.is_none());
         assert!(app.current.is_some(), "取消后任务应继续计时");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Esc：保存当前状态后退出；重启后按 state.toml 恢复进行中的任务与选中类别
+    #[test]
+    fn esc_saves_state_and_restart_restores_it() {
+        let (mut app, dir) = app("escsave");
+        app.selected_category = 1;
+        app.start("学习".to_string(), "学习".to_string());
+        assert!(!app.on_key(key(KeyCode::Esc)), "Esc 应退出");
+        // 退出后 state.toml 应含进行中任务（不结算）
+        let st = state::load(&dir.join("state.toml")).unwrap();
+        assert!(st.running.is_some(), "Esc 退出不应结算进行中的任务");
+        assert_eq!(st.selected_category.as_deref(), Some("学习"));
+        // 重启：新 App 按原开始时间恢复计时
+        let app2 = App::with_paths(test_paths(&dir));
+        assert!(app2.current.is_some(), "重启后应恢复进行中的任务");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 收到重复启动通知只提示状态栏，不动应用状态
+    #[test]
+    fn secondary_launch_sets_status_only() {
+        let (mut app, dir) = app("secondary");
+        app.start("学习".to_string(), "x".to_string());
+        app.on_secondary_launch();
+        assert!(app
+            .status
+            .as_deref()
+            .unwrap_or_default()
+            .contains("重复启动"));
+        assert!(app.current.is_some(), "通知不应影响进行中的任务");
         let _ = fs::remove_dir_all(&dir);
     }
 

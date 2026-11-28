@@ -6,12 +6,13 @@ Ratatui 终端计时记录 TUI。支持 CSV 持久化、可配置 slogan、活�
 
 ```
 timelog-tui/
-├── Cargo.toml            # 依赖：ratatui, chrono(serde), csv, serde, toml, arboard（+ dev: unicode-width）
+├── Cargo.toml            # 依赖：ratatui, chrono(serde), csv, serde, toml, arboard, interprocess（+ dev: unicode-width）
 └── src/
     ├── main.rs           # App 状态机、按键路由（on_key）、计时视图渲染、剪贴板 to_clipboard
     ├── storage.rs        # CSV 持久化：append_record / load_records / ensure_csv（兼容旧 CSV）
     ├── config.rs         # config.toml 加载/默认值（START_SLOGAN/END_SLOGAN 常量即默认值来源）
     ├── paths.rs          # XDG Base Directory 路径解析
+    ├── single_instance.rs # 单实例守卫：OS 级文件锁 + 本地 IPC 通知/唤起
     ├── state.rs          # 运行状态 state.toml（上次选中类别）
     ├── pie.rs            # 饼图视图：聚合（按 task/category）+ 方案 A 扇形渲染
     ├── text.rs           # 渲染层文本归一化（宽度模型不一致字符，见下）
@@ -24,7 +25,7 @@ timelog-tui/
 | --- | --- | --- | --- |
 | 配置 | `XDG_CONFIG_HOME` | `~/.config/timelog-tui/` | `config.toml`（slogan、categories） |
 | 业务数据 | `XDG_DATA_HOME` | `~/.local/share/timelog-tui/` | `timelog.csv`（计时记录主库） |
-| 运行状态 | `XDG_STATE_HOME` | `~/.local/state/timelog-tui/` | `state.toml`（上次选中类别 + 进行中任务及开始时间） |
+| 运行状态 | `XDG_STATE_HOME` | `~/.local/state/timelog-tui/` | `state.toml`（上次选中类别 + 进行中任务及开始时间）+ `instance.lock` / `instance.sock`（单实例锁与 IPC） |
 | 缓存 | `XDG_CACHE_HOME` | `~/.cache/timelog-tui/` | 暂无（无可重建内容，故不创建） |
 
 环境变量须为绝对路径（相对路径按规范忽略，回退默认）。
@@ -37,6 +38,37 @@ timelog-tui/
 `timelog.csv` 时长按秒存储（`duration_sec`），格式化只在渲染层；
 旧 CSV 若无 `category` 列，加载时按 `category="未分类"` 兼容。
 每次 `start()/stop()` 先把已结束会话追加写入 CSV（flush 落盘），再更新内存日志。
+
+## 单实例
+
+同一时刻只允许一个实例。第一个实例在 `~/.local/state/timelog-tui/instance.lock` 上持有
+操作系统级排他文件锁（unix `flock(2)` / windows `LockFileEx`，标准库 `File::try_lock`），
+持有到进程退出；崩溃、`kill -9` 等异常退出由内核自动释放，不会留下“幽灵实例”。
+锁文件可能残留，但从不以“文件是否存在”判活——只有实际拿到锁才是主实例。
+
+再次启动时：
+
+1. 新进程拿不到锁 → 通过本地 IPC（`instance.sock`，unix 域套接字 / windows 命名管道）
+   向主实例发送 `ACTIVATE`，随后正常退出，不创建第二个实例；
+2. 主实例收到后在状态栏提示「检测到重复启动」，并尽力把宿主终端窗口唤到前台（macOS）；
+3. 副实例在单实例判定之前不创建、不读写 config.toml / timelog.csv / state.toml，
+   应用状态与文件写入始终只有主实例在做。
+
+Esc 退出行为不变：退出前把状态落盘（进行中任务不结算），重启后按 `state.toml` 原样恢复。
+
+**新增依赖**：`interprocess`（纯 Rust、零默认依赖）提供跨平台本地 socket
+（macOS/Linux unix 域套接字、Windows 命名管道），避免手写 Win32 命名管道代码；
+文件锁用标准库 `File::try_lock`（Rust 1.89+，`rust-version` 已声明），无额外依赖。
+
+**平台限制**：
+
+- 唤到前台只在 macOS 实现：按 `TERM_PROGRAM` 映射 bundle id 用 `open -b` 激活终端应用
+  （唤起的是终端应用，不是 TUI 所在的具体窗口）；Linux/Windows 需要 wmctrl / Win32
+  窗口句柄，暂不支持唤前台——但重复启动仍会被拦截、正常退出并在主实例状态栏提示。
+- `TERM_PROGRAM` 未知的宿主（如 tmux/screen 内）不唤前台，仅提示。
+- unix 域套接字路径受 `sun_path` 104 字节限制（macOS）；`XDG_STATE_HOME` 过深时
+  自动回退到临时目录（socket 文件名带状态目录散列）。
+- 文件锁是建议性锁（advisory）：只防 timelog-tui 自身双开，不防其他程序改写数据文件。
 
 ## 键位
 

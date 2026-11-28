@@ -1,1 +1,4 @@
 /target
+# exFAT 卷上的 AppleDouble 元数据杂物
+._*
+.DS_Store
