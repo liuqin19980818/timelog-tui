@@ -194,8 +194,10 @@ fn sock_path(paths: &Paths) -> PathBuf {
         // 文件名带路径散列防多用户/多实例目录冲突。
         const MAX_LEN: usize = 100;
         if paths.sock.as_os_str().len() > MAX_LEN {
-            return std::env::temp_dir()
-                .join(format!("timelog-tui-{:08x}.sock", fnv1a(&paths.sock.to_string_lossy())));
+            return std::env::temp_dir().join(format!(
+                "timelog-tui-{:08x}.sock",
+                fnv1a(&paths.sock.to_string_lossy())
+            ));
         }
     }
     paths.sock.clone()

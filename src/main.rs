@@ -60,8 +60,8 @@ struct App {
     status: Option<String>,
     view: View,
     paths: Paths,
-    /// 测试中关闭，避免真实改写系统剪贴板
-    clipboard_enabled: bool,
+    /// 剪贴板写入抽象；None = 禁用（测试用，不触碰真实系统剪贴板）
+    clipboard: Option<Box<dyn ClipboardWriter>>,
     /// 「自定义任务类别」二级窗口是否打开（模态）
     menu_open: bool,
     /// 二级菜单当前选中项索引
@@ -82,7 +82,7 @@ impl App {
     /// 启动入口：按 XDG 路径加载配置、CSV 历史与运行状态（错误进状态栏，不 panic）。
     fn new() -> Self {
         let mut app = Self::with_paths(Paths::resolve());
-        app.clipboard_enabled = true;
+        app.clipboard = Some(Box::new(SystemClipboard));
         app
     }
 
@@ -97,7 +97,7 @@ impl App {
             status: None,
             view: View::Timer,
             paths,
-            clipboard_enabled: false,
+            clipboard: None,
             menu_open: false,
             menu_sel: 0,
             adding: false,
@@ -166,9 +166,36 @@ impl App {
         app
     }
 
-    /// 开始/切换任务。已有会话时 stop() 先落盘旧会话，再写入新会话。
+    /// 开始/切换任务。已有会话时先落盘旧会话，再写入新会话。
+    /// 剪贴板：单独开始写一条「开始」内容；切换时统一写一次两条独立内容，
+    /// 顺序严格为「停止当前任务」在前、「开始新任务」在后。
     fn start(&mut self, category: String, task: String) {
-        self.stop();
+        let (end_clip, mut errs) = self.finish_current();
+        let start_clip = self.begin_task(category, task);
+        match end_clip {
+            Some(end_clip) => {
+                // 切换：两条独立内容（不是一条换行拼接的字符串）
+                if let Some(e) = self.clip_items(&[&end_clip, &start_clip]) {
+                    errs.push(format!("clipboard: {e}"));
+                }
+            }
+            None => {
+                if let Some(e) = self.clip(&start_clip) {
+                    errs.push(format!("clipboard: {e}"));
+                }
+            }
+        }
+        self.status = if errs.is_empty() {
+            None
+        } else {
+            Some(errs.join("  |  "))
+        };
+    }
+
+    /// 开始新任务的落盘核心：更新 log、置 current、写 state，
+    /// 返回按 start_clipboard 模板渲染的剪贴板文本。不触碰剪贴板——
+    /// 由调用方决定写一条（单独开始）还是和结束内容一起写两条（切换）。
+    fn begin_task(&mut self, category: String, task: String) -> String {
         let now = Local::now();
         self.log.push(format!(
             "{} 已开始 [{category}]{}",
@@ -194,60 +221,70 @@ impl App {
         self.current = Some((category, task, now));
         // 记下进行中的任务与开始时间，退出/重启后继续计时
         self.persist_state();
-        if let Some(e) = self.clip(&clip) {
-            self.status = Some(format!("clipboard: {e}"));
-        }
+        clip
     }
 
-    /// 停止当前会话：先把已结束会话追加写入 CSV（flush 落盘），再更新内存 log。
+    /// 结束当前会话的落盘核心：先把已结束会话追加写入 CSV（flush 落盘），
+    /// 再更新内存 log、清除 current、写 state；返回按 end_clipboard 模板渲染的
+    /// 剪贴板文本（没有进行中任务时为 None）。不触碰剪贴板——
+    /// 由调用方决定写一条（单独停止）还是写两条（切换）。
+    fn finish_current(&mut self) -> (Option<String>, Vec<String>) {
+        let Some((category, task, start)) = self.current.take() else {
+            return (None, Vec::new());
+        };
+        let now = Local::now();
+        let secs = (now - start).num_seconds().max(0);
+        let record = Record {
+            date: start.date_naive(),
+            start: start.format("%H:%M:%S").to_string(),
+            end: now.format("%H:%M:%S").to_string(),
+            category: category.clone(),
+            task: task.clone(),
+            duration_sec: secs,
+        };
+        let mut errs: Vec<String> = Vec::new();
+        // 1. 先持久化（flush 落盘）
+        match storage::append_record(&self.paths.csv, &record) {
+            Ok(()) => self.records.push(record),
+            Err(e) => errs.push(format!("csv: {e}")),
+        }
+        // 2. 再更新内存 log 供 UI 显示
+        self.log.push(format!(
+            "{} 已记录 {} [{category}]{}",
+            now.format("%H:%M"),
+            format_duration_zh(secs),
+            task_suffix(&category, &task)
+        ));
+        self.log.push(self.config.end_slogan.clone());
+        self.log.push(String::new());
+        // 剪贴板：按 config 模板渲染
+        let time = now.format("%H:%M").to_string();
+        let start_time = start.format("%H:%M").to_string();
+        let dur = format_duration_zh(secs);
+        let clip = render_clipboard(
+            &self.config.end_clipboard,
+            &[
+                ("time", &time),
+                ("start_time", &start_time),
+                ("end_time", &time),
+                ("task", &task),
+                ("category", &category),
+                ("duration", &dur),
+                ("slogan", &self.config.end_slogan),
+            ],
+        );
+        // 会话已结束：清除进行中状态
+        self.persist_state();
+        (Some(clip), errs)
+    }
+
+    /// 单独停止当前会话：落盘旧会话并写入一条「结束」剪贴板内容。
     fn stop(&mut self) {
-        if let Some((category, task, start)) = self.current.take() {
-            let now = Local::now();
-            let secs = (now - start).num_seconds().max(0);
-            let record = Record {
-                date: start.date_naive(),
-                start: start.format("%H:%M:%S").to_string(),
-                end: now.format("%H:%M:%S").to_string(),
-                category: category.clone(),
-                task: task.clone(),
-                duration_sec: secs,
-            };
-            let mut errs: Vec<String> = Vec::new();
-            // 1. 先持久化（flush 落盘）
-            match storage::append_record(&self.paths.csv, &record) {
-                Ok(()) => self.records.push(record),
-                Err(e) => errs.push(format!("csv: {e}")),
-            }
-            // 2. 再更新内存 log 供 UI 显示
-            self.log.push(format!(
-                "{} 已记录 {} [{category}]{}",
-                now.format("%H:%M"),
-                format_duration_zh(secs),
-                task_suffix(&category, &task)
-            ));
-            self.log.push(self.config.end_slogan.clone());
-            self.log.push(String::new());
-            // 剪贴板：按 config 模板渲染
-            let time = now.format("%H:%M").to_string();
-            let start_time = start.format("%H:%M").to_string();
-            let dur = format_duration_zh(secs);
-            let clip = render_clipboard(
-                &self.config.end_clipboard,
-                &[
-                    ("time", &time),
-                    ("start_time", &start_time),
-                    ("end_time", &time),
-                    ("task", &task),
-                    ("category", &category),
-                    ("duration", &dur),
-                    ("slogan", &self.config.end_slogan),
-                ],
-            );
+        let (end_clip, mut errs) = self.finish_current();
+        if let Some(clip) = end_clip {
             if let Some(e) = self.clip(&clip) {
                 errs.push(format!("clipboard: {e}"));
             }
-            // 会话已结束：清除进行中状态
-            self.persist_state();
             self.status = if errs.is_empty() {
                 None
             } else {
@@ -256,12 +293,20 @@ impl App {
         }
     }
 
-    /// 把 slogan 写入系统剪贴板；失败仅返回错误串（绝不 panic）。
+    /// 把单条文本写入系统剪贴板；失败仅返回错误串（绝不 panic）。
     fn clip(&self, s: &str) -> Option<String> {
-        if !self.clipboard_enabled {
-            return None;
-        }
-        to_clipboard(s).err()
+        self.clip_items(&[s])
+    }
+
+    /// 把多条独立内容写入系统剪贴板（顺序即参数顺序）；未启用时不触碰系统剪贴板。
+    fn clip_items(&self, items: &[&str]) -> Option<String> {
+        let writer = self.clipboard.as_ref()?;
+        writer.write_items(items).err()
+    }
+
+    /// 是否正在显示「切换任务」模态确认（已有进行中任务时再次触发开始）。
+    fn is_switch_confirm(&self) -> bool {
+        matches!(self.pending, Some(Pending::Start { .. })) && self.current.is_some()
     }
 
     fn current_category(&self) -> String {
@@ -352,9 +397,13 @@ impl App {
                 _ => {}
             },
             View::Timer => {
-                // —— 第 1 层：起停二次确认（模态，防误触）——
-                // Enter 执行、Esc 取消；其余键撤销提示并按常规继续处理。
+                // —— 第 1 层：起停二次确认（防误触）——
+                // Enter 执行、Esc 取消。已有进行中任务时的开始确认是模态弹窗
+                // （切换任务确认，见 draw_switch_window）：其余键忽略且保持弹窗；
+                // 普通确认则撤销提示并按常规继续处理。
                 if let Some(pending) = self.pending.take() {
+                    let modal_switch =
+                        matches!(pending, Pending::Start { .. }) && self.current.is_some();
                     match key.code {
                         KeyCode::Enter => {
                             match pending {
@@ -366,8 +415,13 @@ impl App {
                             }
                             return true;
                         }
-                        KeyCode::Esc => return true, // 仅取消提示，不退出程序
-                        _ => {}                      // 撤销提示，继续走下方常规路由
+                        KeyCode::Esc => return true, // 仅取消提示/弹窗，不退出程序
+                        _ if modal_switch => {
+                            // 模态：必须等待 Enter 确认或 Esc 取消，其余键一律忽略
+                            self.pending = Some(pending);
+                            return true;
+                        }
+                        _ => {} // 撤销提示，继续走下方常规路由
                     }
                 }
                 // —— 第 2 层：「自定义任务类别」二级窗口（模态）——
@@ -464,6 +518,81 @@ impl App {
             self.input.clear();
         }
     }
+}
+
+/// 剪贴板写入抽象：真实实现走系统剪贴板，测试可注入记录/失败实现，
+/// 不依赖真实 GUI 剪贴板（沿用 clipboard_enabled 的可注入思路）。
+trait ClipboardWriter {
+    /// 写入若干条独立内容，顺序即参数顺序。
+    fn write_items(&self, items: &[&str]) -> Result<(), String>;
+}
+
+/// 真实系统剪贴板：单条走 arboard / xclip，多条在 macOS 走 NSPasteboard 多 item。
+struct SystemClipboard;
+
+impl ClipboardWriter for SystemClipboard {
+    fn write_items(&self, items: &[&str]) -> Result<(), String> {
+        to_clipboard_items(items)
+    }
+}
+
+/// 写多条独立内容到系统剪贴板（顺序即参数顺序）。
+/// - 0 条：什么也不做。
+/// - 1 条：走 [`to_clipboard`]（保持原单条行为）。
+/// - macOS：NSPasteboard 写入多个独立 NSPasteboardItem，每个 item 一个字符串，
+///   不是用换行拼成一条文本。
+/// - Linux/Windows：系统剪贴板没有「多条纯文本 item」的通用概念，明确降级为
+///   把各项按顺序用换行连接后写为单条文本（先停止、后开始的顺序不变）。
+fn to_clipboard_items(items: &[&str]) -> Result<(), String> {
+    match items {
+        [] => Ok(()),
+        [one] => to_clipboard(one),
+        _ => {
+            #[cfg(target_os = "macos")]
+            {
+                to_clipboard_ns_items(items)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                to_clipboard(&items.join("\n"))
+            }
+        }
+    }
+}
+
+/// macOS：NSPasteboard 写入多个独立 NSPasteboardItem（每个 item 一个字符串）。
+/// 失败只返回错误串，绝不 panic。
+#[cfg(target_os = "macos")]
+fn to_clipboard_ns_items(items: &[&str]) -> Result<(), String> {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
+    };
+    use objc2_foundation::{NSArray, NSString};
+
+    autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+            Vec::with_capacity(items.len());
+        for s in items {
+            let item = NSPasteboardItem::new();
+            // NSPasteboardTypeString 是 extern static，读取需要 unsafe
+            let ok =
+                unsafe { item.setString_forType(&NSString::from_str(s), NSPasteboardTypeString) };
+            if !ok {
+                return Err("NSPasteboardItem#setString:forType: returned false".to_string());
+            }
+            objects.push(ProtocolObject::from_retained(item));
+        }
+        let array = NSArray::from_retained_slice(&objects);
+        if pasteboard.writeObjects(&array) {
+            Ok(())
+        } else {
+            Err("NSPasteboard#writeObjects: returned false".to_string())
+        }
+    })
 }
 
 /// 把文本写入系统剪贴板，跨平台：
@@ -574,6 +703,14 @@ fn format_loaded_line(r: &Record) -> String {
 }
 
 fn main() -> std::io::Result<()> {
+    // --version / -V：不进入单实例判定与终端初始化，直接打印版本退出
+    if std::env::args()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("timelog-tui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // 单实例判定必须先于 App::new() 与终端初始化：副实例不触碰任何应用状态文件，
     // 只通过 IPC 通知已有实例后正常退出。
     let instance = match single_instance::acquire(&Paths::resolve())? {
@@ -589,7 +726,10 @@ fn main() -> std::io::Result<()> {
     result
 }
 
-fn run(terminal: &mut DefaultTerminal, instance: &single_instance::Instance) -> std::io::Result<()> {
+fn run(
+    terminal: &mut DefaultTerminal,
+    instance: &single_instance::Instance,
+) -> std::io::Result<()> {
     let mut app = App::new();
     loop {
         // 其他启动尝试（副实例）：尽力唤起本窗口 + 状态栏提示
@@ -701,6 +841,77 @@ fn draw_timer(f: &mut Frame, app: &App) {
     if app.menu_open {
         draw_menu_window(f, app);
     }
+
+    // 「切换任务」模态确认浮层（已有进行中任务时再次触发开始）
+    if app.is_switch_confirm() {
+        draw_switch_window(f, app);
+    }
+}
+
+/// 「切换任务」模态确认窗口：已有任务正在进行时再次触发开始，
+/// 居中浮层明确告知当前进行中的任务（类别/任务名 + 开始时间）与新任务。
+/// on_key 第 1 层接管按键：Enter 确认切换、Esc 取消（其余键忽略）。
+fn draw_switch_window(f: &mut Frame, app: &App) {
+    use unicode_width::UnicodeWidthStr;
+    let (Some(Pending::Start { category, task }), Some((cur_cat, cur_task, cur_start))) =
+        (&app.pending, &app.current)
+    else {
+        return;
+    };
+    let title = text::for_terminal("切换任务确认");
+    let warn = text::for_terminal("已有任务正在进行，现在要开始新任务？");
+    let cur_label = "当前进行中：";
+    let cur_value = text::for_terminal(&format!(
+        "[{}]{}  开始于 {}",
+        cur_cat,
+        task_suffix(cur_cat, cur_task),
+        cur_start.format("%H:%M:%S")
+    ));
+    let new_label = "新任务：";
+    let new_value = text::for_terminal(&format!("[{category}]{}", task_suffix(category, task)));
+    let hint = text::for_terminal("Enter 确认切换，Esc 取消");
+    let content_w = [
+        title.width() + 2,
+        warn.width(),
+        cur_label.width() + cur_value.width(),
+        new_label.width() + new_value.width(),
+        hint.width(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(20);
+    let width = (content_w as u16 + 4).min(f.area().width.saturating_sub(2));
+    let height = 7u16.min(f.area().height.saturating_sub(2));
+    let area = f.area();
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+    let lines = vec![
+        Line::from(Span::styled(warn, theme::bold(theme::amber()))),
+        Line::from(vec![
+            Span::styled(cur_label, Style::default().fg(theme::muted())),
+            Span::styled(cur_value, theme::bold(theme::ink())),
+        ]),
+        Line::from(vec![
+            Span::styled(new_label, Style::default().fg(theme::muted())),
+            Span::styled(new_value, theme::bold(theme::teal())),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(hint, Style::default().fg(theme::muted()))),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border())
+        .title(Span::styled(
+            format!(" {title} "),
+            theme::bold(theme::teal()),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 /// 「自定义任务类别」二级窗口：居中浮层，模态（on_key 第 2 层接管按键）。
@@ -809,19 +1020,19 @@ fn help_line(app: &App) -> Line<'static> {
     let tokens: Vec<&str> = if let Some(pending) = &app.pending {
         match pending {
             Pending::Start { category, task } => {
-                spans.push(Span::styled("确认开始：", theme::bold(theme::amber())));
-                spans.push(Span::styled(
-                    text::for_terminal(&format!("[{category}]{}", task_suffix(category, task))),
-                    theme::bold(theme::ink()),
-                ));
                 if app.current.is_some() {
+                    // 切换确认：详情由模态窗口（draw_switch_window）展示，
+                    // 帮助行只留按键提示
+                    vec!["Enter 确认切换", "Esc 取消"]
+                } else {
+                    spans.push(Span::styled("确认开始：", theme::bold(theme::amber())));
                     spans.push(Span::styled(
-                        "（切换将结束当前任务）",
-                        Style::default().fg(theme::muted()),
+                        text::for_terminal(&format!("[{category}]{}", task_suffix(category, task))),
+                        theme::bold(theme::ink()),
                     ));
+                    spans.push(Span::raw("  "));
+                    vec!["Enter 确认", "Esc 取消"]
                 }
-                spans.push(Span::raw("  "));
-                vec!["Enter 确认", "Esc 取消"]
             }
             Pending::Stop => {
                 let detail = app
@@ -897,8 +1108,10 @@ fn help_line(app: &App) -> Line<'static> {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+    use std::cell::RefCell;
     use std::fs;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("timelog-main-test-{}-{tag}", std::process::id()))
@@ -1634,6 +1847,270 @@ mod tests {
             buf_text.contains("[杂务] 收拾房间"),
             "计时器未显示任务:\n{buf_text}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 测试用剪贴板：按调用顺序记录每次写入的 items（一次调用 = 一组独立内容）。
+    #[derive(Clone, Default)]
+    struct RecordingClipboard {
+        writes: Rc<RefCell<Vec<Vec<String>>>>,
+    }
+
+    impl RecordingClipboard {
+        fn new() -> Self {
+            Self::default()
+        }
+        fn writes(&self) -> Vec<Vec<String>> {
+            self.writes.borrow().clone()
+        }
+        fn clear(&self) {
+            self.writes.borrow_mut().clear();
+        }
+    }
+
+    impl ClipboardWriter for RecordingClipboard {
+        fn write_items(&self, items: &[&str]) -> Result<(), String> {
+            self.writes
+                .borrow_mut()
+                .push(items.iter().map(|s| s.to_string()).collect());
+            Ok(())
+        }
+    }
+
+    /// 测试用失败剪贴板：模拟系统剪贴板写入失败。
+    struct FailingClipboard;
+
+    impl ClipboardWriter for FailingClipboard {
+        fn write_items(&self, _items: &[&str]) -> Result<(), String> {
+            Err("模拟剪贴板写入失败".to_string())
+        }
+    }
+
+    fn with_recording_clipboard(app: &mut App) -> RecordingClipboard {
+        let rec = RecordingClipboard::new();
+        app.clipboard = Some(Box::new(rec.clone()));
+        rec
+    }
+
+    fn csv_records(dir: &std::path::Path) -> Vec<Record> {
+        storage::load_records(&dir.join("timelog.csv")).unwrap()
+    }
+
+    /// 切换任务：只统一写一次剪贴板，两条独立内容，顺序为
+    /// item[0] = 停止当前任务（end 模板）、item[1] = 开始新任务（start 模板）。
+    #[test]
+    fn switch_writes_two_independent_clipboard_items_stop_first_start_last() {
+        let (mut app, dir) = app("switchclip");
+        let rec = with_recording_clipboard(&mut app);
+        app.start("学习".to_string(), "学习".to_string());
+        rec.clear();
+        app.start("睡觉".to_string(), "睡觉".to_string());
+
+        let writes = rec.writes();
+        assert_eq!(writes.len(), 1, "切换路径应只统一写一次剪贴板");
+        let items = &writes[0];
+        assert_eq!(items.len(), 2, "应为两条独立内容，而不是一条拼接字符串");
+        assert!(
+            items[0].contains("已记录") && items[0].contains("学习"),
+            "item[0] 应是停止当前任务的内容: {items:?}"
+        );
+        assert!(
+            !items[0].contains("已开始"),
+            "item[0] 不应混入开始内容: {items:?}"
+        );
+        assert!(
+            items[0].ends_with(&app.config.end_slogan),
+            "item[0] 应使用 end_clipboard 模板渲染: {items:?}"
+        );
+        assert!(
+            items[1].contains("已开始 睡觉"),
+            "item[1] 应是开始新任务的内容: {items:?}"
+        );
+        assert!(
+            !items[1].contains("已记录"),
+            "item[1] 不应混入停止内容: {items:?}"
+        );
+        assert!(
+            items[1].contains(&app.config.start_slogan),
+            "item[1] 应使用 start_clipboard 模板渲染: {items:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 自定义无换行模板：每条 item 恰好是一份完整渲染结果（独立内容，非拼接）。
+    #[test]
+    fn switch_clipboard_items_are_separate_rendered_templates() {
+        let (mut app, dir) = app("switchclip-custom");
+        app.config.end_clipboard = "END|{category}|{task}|{duration}".to_string();
+        app.config.start_clipboard = "START|{category}|{task}|{time}".to_string();
+        let rec = with_recording_clipboard(&mut app);
+        app.start("学习".to_string(), "写代码".to_string());
+        rec.clear();
+        app.start("睡觉".to_string(), "睡觉".to_string());
+
+        let writes = rec.writes();
+        assert_eq!(writes.len(), 1);
+        let items = &writes[0];
+        assert_eq!(items.len(), 2);
+        assert!(
+            items[0].starts_with("END|学习|写代码|"),
+            "item[0] 应是结束当前任务: {items:?}"
+        );
+        assert!(
+            items[1].starts_with("START|睡觉|睡觉|"),
+            "item[1] 应是开始新任务: {items:?}"
+        );
+        assert!(!items[0].contains("START"), "两条内容必须独立: {items:?}");
+        assert!(!items[1].contains("END"), "两条内容必须独立: {items:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 单独开始 / 单独停止仍保持原来的单条剪贴板行为。
+    #[test]
+    fn single_start_and_stop_write_one_clipboard_item_each() {
+        let (mut app, dir) = app("singleclip");
+        let rec = with_recording_clipboard(&mut app);
+        app.start("学习".to_string(), "学习".to_string());
+        let writes = rec.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].len(), 1, "单独开始只写一条");
+        assert!(writes[0][0].contains("已开始"));
+        rec.clear();
+        app.stop();
+        let writes = rec.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].len(), 1, "单独停止只写一条");
+        assert!(writes[0][0].contains("已记录"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 切换确认弹窗（Enter 确认）：旧任务落盘、新任务成为 current、
+    /// 剪贴板两条顺序正确、state 同步；重复 Enter 不会重复 stop/start。
+    #[test]
+    fn switch_confirm_enter_persists_old_and_starts_new_with_two_items() {
+        let (mut app, dir) = app("switchok");
+        let rec = with_recording_clipboard(&mut app);
+        app.start("学习".to_string(), "学习".to_string());
+        rec.clear();
+        app.selected_category = 0; // 「睡觉」
+
+        // 第一次 Enter：只弹出切换确认模态窗口，不落盘、不写剪贴板
+        assert!(app.on_key(key(KeyCode::Enter)));
+        assert!(app.is_switch_confirm(), "应弹出切换确认窗口");
+        assert!(app.current.is_some());
+        assert_eq!(app.current.as_ref().unwrap().0, "学习");
+        assert!(csv_records(&dir).is_empty(), "确认前不应写 CSV");
+        assert!(rec.writes().is_empty(), "确认前不应写剪贴板");
+
+        // 模态窗口内容：明确提示 + 当前任务（含开始时间）+ 新任务
+        let backend = TestBackend::new(90, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buf_text = buffer_text(terminal.backend().buffer());
+        assert!(
+            buf_text.contains("已有任务正在进行"),
+            "弹窗缺少提示:\\n{buf_text}"
+        );
+        assert!(
+            buf_text.contains("当前进行中：[学习]"),
+            "弹窗缺少当前任务:\\n{buf_text}"
+        );
+        assert!(
+            buf_text.contains("开始于"),
+            "弹窗缺少当前任务开始时间:\\n{buf_text}"
+        );
+        assert!(
+            buf_text.contains("新任务：[睡觉]"),
+            "弹窗缺少新任务:\\n{buf_text}"
+        );
+        assert!(
+            buf_text.contains("Enter 确认切换") && buf_text.contains("Esc 取消"),
+            "弹窗缺少按键提示:\\n{buf_text}"
+        );
+
+        // Enter 确认：旧任务落盘、新任务成为 current、剪贴板两条顺序正确
+        assert!(app.on_key(key(KeyCode::Enter)));
+        assert!(!app.is_switch_confirm(), "确认后弹窗应关闭");
+        let (cat, task, _) = app.current.clone().expect("应有新的进行中任务");
+        assert_eq!((cat.as_str(), task.as_str()), ("睡觉", "睡觉"));
+        let records = csv_records(&dir);
+        assert_eq!(records.len(), 1, "旧任务应落盘一条");
+        assert_eq!(records[0].category, "学习");
+        assert_eq!(records[0].task, "学习");
+        let writes = rec.writes();
+        assert_eq!(writes.len(), 1, "确认后应只写一次剪贴板");
+        assert_eq!(writes[0].len(), 2, "应为两条独立内容");
+        assert!(writes[0][0].contains("已记录") && writes[0][0].contains("学习"));
+        assert!(writes[0][1].contains("已开始 睡觉"));
+        let st = state::load(&dir.join("state.toml")).unwrap();
+        assert_eq!(st.running.expect("state 应记录新任务").category, "睡觉");
+
+        // 重复 Enter：只再次弹出确认，不会重复 stop/start
+        assert!(app.on_key(key(KeyCode::Enter)));
+        assert!(app.is_switch_confirm());
+        assert_eq!(csv_records(&dir).len(), 1, "不应重复 stop/start");
+        assert_eq!(rec.writes().len(), 1, "不应重复写剪贴板");
+        assert_eq!(app.current.as_ref().unwrap().0, "睡觉");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 切换确认弹窗（Esc 取消）：current 不变、CSV 不新增、剪贴板不写、state 不变；
+    /// 弹窗是模态的：其余键忽略且不关闭弹窗。
+    #[test]
+    fn switch_confirm_esc_cancels_without_side_effects() {
+        let (mut app, dir) = app("switchcancel");
+        let rec = with_recording_clipboard(&mut app);
+        app.start("学习".to_string(), "学习".to_string());
+        rec.clear();
+        let before = app.current.clone().unwrap();
+        let state_before = fs::read_to_string(dir.join("state.toml")).unwrap();
+        app.selected_category = 0; // 「睡觉」
+
+        assert!(app.on_key(key(KeyCode::Enter)));
+        assert!(app.is_switch_confirm());
+        // 模态：非 Enter/Esc 键忽略，弹窗保持，类别与视图都不动
+        assert!(app.on_key(key(KeyCode::Char('p'))));
+        assert!(matches!(app.view, View::Timer), "模态应挡住 p 切饼图");
+        assert!(app.on_key(key(KeyCode::Tab)));
+        assert_eq!(app.selected_category, 0, "模态应挡住类别切换");
+        assert!(app.on_key(key(KeyCode::Char('s'))));
+        assert!(app.is_switch_confirm(), "非 Enter/Esc 不应关闭弹窗");
+        assert_eq!(rec.writes().len(), 0);
+        assert!(csv_records(&dir).is_empty());
+
+        // Esc 取消：无任何副作用，也不退出程序（on_key 返回 true）
+        assert!(app.on_key(key(KeyCode::Esc)));
+        assert!(!app.is_switch_confirm(), "Esc 应关闭弹窗");
+        assert_eq!(app.current.as_ref(), Some(&before), "current 应保持不变");
+        assert!(csv_records(&dir).is_empty(), "取消不应写 CSV");
+        assert!(rec.writes().is_empty(), "取消不应写剪贴板");
+        assert_eq!(
+            fs::read_to_string(dir.join("state.toml")).unwrap(),
+            state_before,
+            "取消不应改写 state"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 剪贴板写入失败：状态栏可见错误，任务状态仍保持一致（旧任务已落盘、新任务进行中）。
+    #[test]
+    fn switch_clipboard_failure_sets_status_and_keeps_state_consistent() {
+        let (mut app, dir) = app("switchfail");
+        app.start("学习".to_string(), "学习".to_string());
+        app.clipboard = Some(Box::new(FailingClipboard));
+        app.start("睡觉".to_string(), "睡觉".to_string());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(
+            status.contains("clipboard:"),
+            "剪贴板失败应在状态栏可见: {status}"
+        );
+        let (cat, _, _) = app.current.clone().expect("新任务应已开始");
+        assert_eq!(cat, "睡觉", "剪贴板失败不应破坏任务状态");
+        let records = csv_records(&dir);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].category, "学习");
+        let st = state::load(&dir.join("state.toml")).unwrap();
+        assert_eq!(st.running.expect("state 应记录新任务").category, "睡觉");
         let _ = fs::remove_dir_all(&dir);
     }
 

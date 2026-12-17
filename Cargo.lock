@@ -925,12 +925,15 @@ dependencies = [
 
 [[package]]
 name = "timelog-tui"
-version = "0.20.0"
+version = "0.30.0"
 dependencies = [
  "arboard",
  "chrono",
  "csv",
  "interprocess",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "ratatui",
  "serde",
  "toml",
